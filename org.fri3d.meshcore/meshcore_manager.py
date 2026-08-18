@@ -39,16 +39,34 @@ import meshcore_dm       # noqa: F401
 import meshcore_radio    # noqa: F401
 import meshcore_version  # noqa: F401
 
-MESHCORE_RADIO = dict(
-    freq=869.618, bw=62.5, sf=8,
-    cr=8,   # 4/8 -- the MeshCore config used in Belgium (must match the local network)
+import meshcore_presets  # noqa: F401
+
+# The parts of the radio config that are NOT a regional choice: they are either
+# MeshCore protocol constants (syncWord, preamble, explicit header, CRC) or facts
+# about this board's SX1262 (TCXO on DIO3 at 3.0V -- the datasheet wants the TCXO
+# supply at least 200mV under VCC; DC-DC not LDO; 140mA current limit for 22dBm).
+# Changing any of these breaks interop or the hardware, so they stay put.
+#
+# freq / bw / sf / cr moved to meshcore_presets + the radio_params() preference.
+MESHCORE_RADIO_BASE = dict(
     syncWord=0x12,
     preambleLength=16,
     implicit=False, crcOn=True,
     tcxoVoltage=3.0,
     useRegulatorLDO=False, blocking=True,
-    currentLimit=140.0, power=22,
+    currentLimit=140.0,
 )
+
+DEFAULT_TX_POWER = 22           # dBm at the chip
+
+# Preference keys for the radio config. Params are stored as the CLI's own
+# "freq,bw,sf,cr" string rather than four keys: it round-trips through
+# SharedPreferences' string API (no int/float accessor needed), it is one atomic
+# write so a half-applied config cannot survive a crash, and it can be pasted
+# straight out of `meshcli get radio`.
+RADIO_PRESET_PREF = "radio_preset"
+RADIO_PARAMS_PREF = "radio_params"
+RADIO_POWER_PREF = "radio_power"
 
 class _DummyLock:
     """No-op lock for desktop simulation / ports without _thread."""
@@ -189,6 +207,9 @@ class MeshCoreManager:
         if st is not None:
             mode = self._MODE_NAMES.get(st & 0x70, "stuck")   # 0x00/unknown -> stuck
         return {
+            "preset": meshcore_presets.label(self.radio_preset()),
+            "params": meshcore_presets.describe(self.radio_params()),
+            "power": self.radio_power(),
             "enabled": self.is_service_enabled(),
             "running": self._running,
             "ready": self._radio_ready,
@@ -315,6 +336,109 @@ class MeshCoreManager:
         else:
             self.stop()
         self._notify("service", on)
+
+    # --- radio preset / parameters (persisted, applied on next bring-up) ---- #
+
+    def radio_preset(self):
+        """The stored preset id, or CUSTOM_ID when the params match no preset.
+
+        Derived from the params rather than trusted from its own key: if someone
+        edits the params by hand to a preset's exact numbers, this should say so,
+        and a stale preset id must never contradict the numbers actually in use.
+        """
+        return meshcore_presets.match(self.radio_params())
+
+    def radio_params(self):
+        """The four tunable LoRa params in use: {'freq','bw','sf','cr'}.
+
+        Falls back to the stored preset, then to the app default. Never returns
+        None and never returns something that fails validate() -- the radio is
+        brought up from this on a background thread where a KeyError would just
+        print and leave the badge deaf.
+        """
+        try:
+            from mpos import SharedPreferences
+            p = SharedPreferences(NICKNAME_PREFS)
+            prm = meshcore_presets.parse(p.get_string(RADIO_PARAMS_PREF, ""))
+            if prm is not None:
+                return prm
+            prm = meshcore_presets.params(p.get_string(RADIO_PRESET_PREF, ""))
+            if prm is not None:
+                return prm
+        except Exception as e:
+            print("MeshCore: radio_params read error:", repr(e))
+        return meshcore_presets.default_params()
+
+    def radio_power(self):
+        """TX power in dBm, clamped to the active preset's regulatory ceiling."""
+        power = DEFAULT_TX_POWER
+        try:
+            from mpos import SharedPreferences
+            raw = SharedPreferences(NICKNAME_PREFS).get_string(RADIO_POWER_PREF, "")
+            if raw:
+                power = int(float(raw))
+        except Exception as e:
+            print("MeshCore: radio_power read error:", repr(e))
+        ceiling = meshcore_presets.max_power(self.radio_preset(), DEFAULT_TX_POWER)
+        return max(1, min(power, ceiling))
+
+    def radio_kwargs(self):
+        """Full begin() kwargs: the fixed base plus the tunable params and power."""
+        kw = dict(MESHCORE_RADIO_BASE)
+        kw.update(self.radio_params())
+        kw["power"] = self.radio_power()
+        return kw
+
+    def set_radio_params(self, prm, power=None, restart=True):
+        """Persist radio params (and optionally TX power). Returns (ok, err).
+
+        Validated here as well as in the UI: this is also the entry point for a
+        preset applied programmatically, and an out-of-range value reaches the
+        chip on a background thread where the failure is silent.
+
+        With restart=True the radio is torn down and brought back up on the new
+        config immediately -- unlike the C firmware, which needs a reboot for a
+        `set radio`. The caller gets control back at once; the bring-up is
+        threaded, so watch the Me-tab diagnostics for the result.
+        """
+        ok, err = meshcore_presets.validate(prm)
+        if not ok:
+            return (False, err)
+        if power is not None:
+            try:
+                power = int(power)
+            except (TypeError, ValueError):
+                return (False, "TX power must be a whole number of dBm")
+            if not (1 <= power <= 22):
+                return (False, "TX power %d dBm is outside 1-22" % power)
+        try:
+            from mpos import SharedPreferences
+            ed = SharedPreferences(NICKNAME_PREFS).edit()
+            ed.put_string(RADIO_PARAMS_PREF, meshcore_presets.to_string(prm))
+            # Stored for provenance only -- radio_preset() re-derives it from the
+            # params, so this never becomes a second source of truth.
+            ed.put_string(RADIO_PRESET_PREF, meshcore_presets.match(prm))
+            if power is not None:
+                ed.put_string(RADIO_POWER_PREF, "%d" % power)
+            ed.commit()
+        except Exception as e:
+            print("MeshCore: set_radio_params error:", repr(e))
+            return (False, str(e))
+        print("MeshCore: radio set to %s (%s), power %d dBm"
+              % (meshcore_presets.describe(prm),
+                 meshcore_presets.label(meshcore_presets.match(prm)),
+                 self.radio_power()))
+        self._notify("radio_params", prm)
+        if restart and self._running and not simulation_mode:
+            self.restart()
+        return (True, None)
+
+    def apply_radio_preset(self, preset_id, restart=True):
+        """Switch to a named preset. Returns (ok, err)."""
+        prm = meshcore_presets.params(preset_id)
+        if prm is None:
+            return (False, "unknown preset '%s'" % preset_id)
+        return self.set_radio_params(prm, restart=restart)
 
     def nickname(self):
         try:
@@ -759,7 +883,7 @@ class MeshCoreManager:
             # one (MicroPythonOS#229) renames every method. Returns it untouched on the
             # driver 0.17.x ships, so this costs nothing today.
             self._radio = meshcore_radio.adapt(LoRaManager.radioChip)
-            state = self._radio.begin(**MESHCORE_RADIO)
+            state = self._radio.begin(**self.radio_kwargs())
             print("MeshCoreManager: begin state=%s (attempt %d)" % (state, attempt))
             if state == 0:
                 break
@@ -776,7 +900,8 @@ class MeshCoreManager:
                 self._radio.setDio2AsRfSwitch(False)
                 self._rf_sw.value(1); print("RF_SW set to HIGH")
             self._radio_ready = True
-            print("MeshCoreManager: passive receive started, worker-polled (begin state=%s)" % state)
+            print("MeshCoreManager: passive receive started, worker-polled (begin state=%s) on %s @ %d dBm"
+                  % (state, meshcore_presets.describe(self.radio_params()), self.radio_power()))
             return True
         except Exception as e:
             print("MeshCoreManager: RX setup failed:", repr(e))
