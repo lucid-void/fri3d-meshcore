@@ -26,6 +26,7 @@ from meshcore_manager import MeshCoreManager
 # Imported at module load, like meshcore_manager's siblings: a lazy import inside a function
 # runs after the app dir has left sys.path and fails on MicroPython.
 import meshcore_version
+import meshcore_presets
 
 # Buttons default to the theme's accent colour, and the focus ring is that same colour --
 # so the selection is invisible on them. Give buttons a dark neutral fill (distinct from the
@@ -170,6 +171,8 @@ class MeshCoreHome(Activity):
         self.share_qr_btn = None
         self.service_btn = None
         self.service_btn_label = None
+        self.radio_btn = None
+        self.radio_btn_label = None
         self.diag_label = None
         self._diag_timer = None
         self._keygen_busy = False       # guard: one keygen thread at a time
@@ -651,6 +654,14 @@ class MeshCoreHome(Activity):
         self.share_qr_btn.add_event_cb(lambda e: self._share_contact(), lv.EVENT.CLICKED, None)
         lv.label(self.share_qr_btn).set_text("Share my contact (QR)")
 
+        self.radio_btn = _dark(lv.button(tab))
+        self.radio_btn.set_width(lv.pct(100))
+        self.radio_btn.add_event_cb(lambda e: self._prompt_radio(), lv.EVENT.CLICKED, None)
+        self.radio_btn_label = lv.label(self.radio_btn)
+        self.radio_btn_label.set_long_mode(lv.label.LONG_MODE.WRAP)
+        self.radio_btn_label.set_width(lv.pct(100))
+        self._sync_radio_button()
+
         restart_btn = _dark(lv.button(tab))
         restart_btn.add_event_cb(lambda e: self._restart_radio(), lv.EVENT.CLICKED, None)
         lv.label(restart_btn).set_text("Restart radio")
@@ -774,6 +785,42 @@ class MeshCoreHome(Activity):
         if name and MeshCoreManager.get_instance().set_nickname(name):
             lv.async_call(lambda _: self.name_label.set_text("Name: " + name), None)
 
+    # --- radio preset ------------------------------------------------------- #
+
+    def _sync_radio_button(self):
+        if getattr(self, "radio_btn_label", None) is None:
+            return
+        m = MeshCoreManager.get_instance()
+        self.radio_btn_label.set_text("Radio: %s\n%s"
+                                      % (meshcore_presets.label(m.radio_preset()),
+                                         meshcore_presets.describe(m.radio_params())))
+
+    def _prompt_radio(self):
+        m = MeshCoreManager.get_instance()
+        self.startActivityForResult(
+            Intent(activity_class=RadioSettingsActivity,
+                   extras={"params": meshcore_presets.to_string(m.radio_params()),
+                           "power": m.radio_power()}),
+            self._on_radio_result)
+
+    def _on_radio_result(self, result):
+        if not result or not result.get("result_code"):
+            return
+        data = result.get("data", {})
+        prm = meshcore_presets.parse(data.get("params", ""))
+        if prm is None:
+            return
+        # set_radio_params restarts the radio itself when the service is running,
+        # so a change takes effect without a reboot -- unlike `set radio` on the
+        # C firmware. It returns before the bring-up thread finishes; the 2s
+        # diagnostics timer on this tab is what reports the outcome.
+        ok, err = MeshCoreManager.get_instance().set_radio_params(prm, data.get("power"))
+        if not ok:
+            lv.async_call(lambda _: self._confirm("Could not apply: %s" % err,
+                                                  lambda: None, yes="OK", no=None), None)
+            return
+        lv.async_call(lambda _: self._sync_radio_button(), None)
+
     @staticmethod
     def _build_firmware_line(tab):
         """Show the coprocessor firmware version, flagged when it is below the minimum."""
@@ -823,7 +870,8 @@ class MeshCoreHome(Activity):
         state = {"listening": "listening (RX)", "transmitting": "transmitting",
                  "standby": "idle (standby)", "tuning": "tuning",
                  "stuck": "STUCK -- power-cycle the badge"}.get(s["mode"], "starting...")
-        lines = ["Radio: " + state]
+        lines = ["Radio: " + state,
+                 "  %s  %d dBm" % (s.get("params", "?"), s.get("power", 0))]
         rx = s["last_rx_ms"]
         seen = ("  (%ds ago)" % (rx // 1000)) if (rx is not None and rx < 3600000) else ""
         lines.append("Received %d pkts%s" % (s["rx_count"], seen))
@@ -888,6 +936,8 @@ class MeshCoreHome(Activity):
         elif event == "identity":
             self.update_ui_threadsafe_if_foreground(
                 lambda: (self._refresh_identity(), self._refresh_name(), self._refresh_dms()))
+        elif event == "radio_params":
+            lv.async_call(lambda _: self._sync_radio_button(), None)
         elif event == "nickname":
             self.update_ui_threadsafe_if_foreground(self._refresh_name)
         elif event == "contacts":
@@ -1289,3 +1339,159 @@ class ShareQRActivity(Activity):
         label.set_text(text)
         label.center()
         self.setContentView(screen)
+
+
+class RadioSettingsActivity(Activity):
+    """Pick a region preset, or type the four LoRa parameters by hand.
+
+    Intent extras: params ("freq,bw,sf,cr"), power (int dBm).
+    Returns {"params": "freq,bw,sf,cr", "power": int}.
+
+    Presets and custom fields are one screen rather than two modes: tapping a
+    preset FILLS the fields instead of replacing them, so "start from EU narrow,
+    then change SF to 7" -- which is the actual common case when joining a mesh
+    that has drifted from any published preset -- is one screen and no re-typing.
+    The fields are always the source of truth; the preset buttons are shortcuts.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.fields = {}
+        self.power_ta = None
+        self.keyboard = None
+        self.err_label = None
+
+    def onCreate(self):
+        intent = self.getIntent()
+        extras = (intent.extras if intent is not None else {}) or {}
+        prm = meshcore_presets.parse(extras.get("params", "")) \
+            or meshcore_presets.default_params()
+
+        screen = lv.obj()
+        screen.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        screen.set_style_pad_all(8, 0)
+        screen.set_style_pad_gap(4, 0)
+
+        title = lv.label(screen)
+        title.set_text("Radio settings")
+        title.set_style_text_font(lv.font_montserrat_16, lv.PART.MAIN)
+
+        warn = lv.label(screen)
+        warn.set_text("These must match the mesh you want to join, not just your "
+                      "country. Check a local node with: meshcli -d <node> get radio")
+        warn.set_long_mode(lv.label.LONG_MODE.WRAP)
+        warn.set_width(lv.pct(100))
+        warn.set_style_text_font(lv.font_montserrat_12, lv.PART.MAIN)
+
+        for preset in meshcore_presets.all_presets():
+            btn = _dark(lv.button(screen))
+            btn.set_width(lv.pct(100))
+            btn.add_event_cb(lambda e, p=preset: self._fill(p), lv.EVENT.CLICKED, None)
+            lbl = lv.label(btn)
+            lbl.set_long_mode(lv.label.LONG_MODE.WRAP)
+            lbl.set_width(lv.pct(100))
+            lbl.set_text("%s\n%s" % (preset["label"], meshcore_presets.describe(preset)))
+
+        for key, label, unit in (("freq", "Frequency", "MHz"), ("bw", "Bandwidth", "kHz"),
+                                 ("sf", "Spreading factor", "5-12"),
+                                 ("cr", "Coding rate", "5-8 = 4/5..4/8")):
+            self.fields[key] = self._field(screen, "%s (%s)" % (label, unit),
+                                           self._fmt(prm[key]))
+        self.power_ta = self._field(screen, "TX power (dBm, 1-22)",
+                                    str(extras.get("power", 22)))
+
+        self.err_label = lv.label(screen)
+        self.err_label.set_text("")
+        self.err_label.set_long_mode(lv.label.LONG_MODE.WRAP)
+        self.err_label.set_width(lv.pct(100))
+        self.err_label.set_style_text_color(lv.color_hex(_BADGE_BG), lv.PART.MAIN)
+
+        row = lv.obj(screen)
+        row.set_width(lv.pct(100))
+        row.set_height(lv.SIZE_CONTENT)
+        row.set_flex_flow(lv.FLEX_FLOW.ROW)
+        row.set_style_pad_all(0, 0)
+        row.set_style_pad_gap(8, 0)
+        row.set_style_border_width(0, 0)
+        row.set_style_bg_opa(lv.OPA.TRANSP, 0)
+
+        save = _dark(lv.button(row))
+        save.set_flex_grow(1)
+        save.add_event_cb(lambda e: self._save(), lv.EVENT.CLICKED, None)
+        lv.label(save).set_text(lv.SYMBOL.OK + " Apply")
+
+        cancel = _dark(lv.button(row))
+        cancel.set_flex_grow(1)
+        cancel.add_event_cb(lambda e: self._cancel(), lv.EVENT.CLICKED, None)
+        lv.label(cancel).set_text("Cancel")
+
+        self.keyboard = MposKeyboard(screen)
+        self.keyboard.set_textarea(self.fields["freq"])
+
+        self.setContentView(screen)
+
+    @staticmethod
+    def _fmt(value):
+        """Render without a trailing .0, so 250.0 shows as 250 but 62.5 survives."""
+        return ("%g" % value) if isinstance(value, float) else str(value)
+
+    def _field(self, parent, label, value):
+        lbl = lv.label(parent)
+        lbl.set_text(label)
+        lbl.set_style_text_font(lv.font_montserrat_12, lv.PART.MAIN)
+        ta = lv.textarea(parent)
+        ta.set_one_line(True)
+        ta.set_width(lv.pct(100))
+        ta.set_text(value)
+        ta.add_event_cb(lambda e, t=ta: self._focus(t), lv.EVENT.FOCUSED, None)
+        ta.add_event_cb(lambda e, t=ta: self._focus(t), lv.EVENT.CLICKED, None)
+        return ta
+
+    def _focus(self, ta):
+        try:
+            self.keyboard.set_textarea(ta)
+        except Exception as e:
+            print("RadioSettings: keyboard retarget failed:", repr(e))
+
+    def _fill(self, preset):
+        """Load a preset into the fields. Does not apply -- Apply still does that."""
+        for key in ("freq", "bw", "sf", "cr"):
+            self.fields[key].set_text(self._fmt(preset[key]))
+        try:
+            power = min(int(self.power_ta.get_text() or 22), preset["max_power"])
+            self.power_ta.set_text(str(power))
+        except (ValueError, TypeError):
+            self.power_ta.set_text(str(preset["max_power"]))
+        self.err_label.set_text(preset.get("note", ""))
+
+    def _save(self):
+        text = ",".join((self.fields[k].get_text() or "").strip()
+                        for k in ("freq", "bw", "sf", "cr"))
+        prm = meshcore_presets.parse(text)
+        if prm is None:
+            # parse() folds validation in, so re-run validate for the specific reason
+            # rather than showing a generic "bad input" for an out-of-range SF.
+            rough = None
+            try:
+                parts = [float(x) for x in text.split(",")]
+                rough = {"freq": parts[0], "bw": parts[1],
+                         "sf": int(parts[2]), "cr": int(parts[3])}
+            except (ValueError, IndexError):
+                pass
+            self.err_label.set_text(meshcore_presets.validate(rough)[1]
+                                    or "Could not read those numbers.")
+            return
+        try:
+            power = int(float(self.power_ta.get_text() or 22))
+        except (ValueError, TypeError):
+            self.err_label.set_text("TX power must be a whole number of dBm.")
+            return
+        if not (1 <= power <= 22):
+            self.err_label.set_text("TX power %d dBm is outside 1-22." % power)
+            return
+        self.setResult(True, {"params": meshcore_presets.to_string(prm), "power": power})
+        self.finish()
+
+    def _cancel(self):
+        self.setResult(False, {})
+        self.finish()
