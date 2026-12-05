@@ -952,8 +952,14 @@ class MeshCoreManager:
         if time.ticks_diff(now, self._last_rx_check_ms) < 2000:
             return
         self._last_rx_check_ms = now
-        # Bring-up never completed / a previous re-init failed -> recovery is the only option.
+        # Bring-up never completed / a previous re-init failed -> recovery is the only option,
+        # unless a bring-up is running right now. The worker starts before the init thread has
+        # configured the chip, and _last_reinit_ms is 0: more than 5s after boot the rate limiter
+        # no longer holds, so the watchdog reset and reconfigured the radio from its own thread
+        # while the init thread was doing the same. Two bring-ups, two CH32 resets per start.
         if not self._radio_ready:
+            if self._bringup_in_progress:
+                return
             self._attempt_reinit(now)
             return
         reinit = False
@@ -1000,6 +1006,8 @@ class MeshCoreManager:
         on.  Backing off turns an unrecoverable radio into a quiet one instead of a badge
         that black-screens itself."""
         import time
+        if self._bringup_in_progress:
+            return      # the init thread (or Restart radio) is mid bring-up; look again next tick
         if time.ticks_diff(now, self._last_reinit_ms) < self._reinit_backoff_ms:
             return
         self._last_reinit_ms = now
@@ -1007,10 +1015,13 @@ class MeshCoreManager:
         self._reinit_count += 1
         print("MeshCoreManager: radio re-init (recovering wedged radio, backoff=%dms)"
               % self._reinit_backoff_ms)
+        self._bringup_in_progress = True   # keeps restart() and the watchdog out while we reset
         try:
             self._bring_up_radio()   # sets _radio_ready True on success
         except Exception as e:
             print("MeshCoreManager: re-init failed:", repr(e))
+        finally:
+            self._bringup_in_progress = False
         # Grow unconditionally. _bring_up_radio reports success as soon as setBlockingCallback
         # returns -- deliberately, since it configures RX best-effort even on a bad begin() --
         # so its return value does not mean the radio is actually hearing anything. Only the
