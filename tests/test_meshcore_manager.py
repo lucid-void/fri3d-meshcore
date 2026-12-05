@@ -39,6 +39,24 @@ def test_reinit_waits_for_a_running_bringup():
     print("re-init vs bring-up: ok")
 
 
+def test_removing_a_contact_stops_its_pending_dm():
+    m = _fresh()
+    gone, stays = "ef" * 32, "99" * 32
+    m._contacts[gone] = {"pubkey": gone, "name": "gone"}
+    m._contacts[stays] = {"pubkey": stays, "name": "stays"}
+    msg, msg2 = {"text": "a"}, {"text": "b"}
+    rec = {"kind": "dm", "pubkey": gone, "msg": msg, "attempt": 0, "acks": ["aa", "ab"]}
+    rec2 = {"kind": "dm", "pubkey": stays, "msg": msg2, "attempt": 0, "acks": ["cc"]}
+    m._retries += [rec, rec2]
+    m._pending_acks.update({"aa": (gone, msg), "ab": (gone, msg), "cc": (stays, msg2)})
+    m._pending_order += ["aa", "ab", "cc"]
+    _assert(m.remove_contact(gone))
+    _assert(m._retries == [rec2], "the removed contact's DM is still going to be resent")
+    _assert(sorted(m._pending_acks) == ["cc"] and m._pending_order == ["cc"])
+    _assert(m._mark_delivered(b"\xaa\xaa\xaa\xaa") is False)   # a late ack is ignored
+    print("remove contact: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

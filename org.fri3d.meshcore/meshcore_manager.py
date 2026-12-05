@@ -1682,12 +1682,27 @@ class MeshCoreManager:
         self._notify("contacts", None)
         return (True, None)
 
+    def _forget_dm(self, pubkey_hex):
+        """Stop everything still in flight for a contact: its unacked sends and the acks they
+        are waiting for. Without this a removed contact's DM stayed in the retry list and kept
+        being resent until it ran out of attempts."""
+        for rec in list(self._retries):
+            if rec["kind"] == "dm" and rec["pubkey"] == pubkey_hex:
+                self._retries.remove(rec)
+        for ack_hex in [a for a, (p, _) in self._pending_acks.items() if p == pubkey_hex]:
+            self._pending_acks.pop(ack_hex, None)
+            try:
+                self._pending_order.remove(ack_hex)
+            except ValueError:
+                pass
+
     def remove_contact(self, pubkey_hex):
         if pubkey_hex not in self._contacts:
             return False
         del self._contacts[pubkey_hex]
         self._dm_messages.pop(pubkey_hex, None)
         self._unread.pop(pubkey_hex, None)
+        self._forget_dm(pubkey_hex)    # a DM still waiting for its ack must not be resent
         self._save_contacts()
         self._delete_history(pubkey_hex)   # drop the stored chat history too
         self._notify("contacts", None)
