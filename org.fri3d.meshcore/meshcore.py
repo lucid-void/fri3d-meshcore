@@ -322,7 +322,7 @@ class MeshCoreHome(Activity):
         def _restore():
             try:
                 if grp is not None and prev is not None:
-                    grp.focus_obj(prev)
+                    lv.group_focus_obj(prev)
             except Exception:
                 pass
 
@@ -395,7 +395,7 @@ class MeshCoreHome(Activity):
         def _restore_focus():
             try:
                 if grp is not None and prev is not None:
-                    grp.focus_obj(prev)
+                    lv.group_focus_obj(prev)
             except Exception:
                 pass
 
@@ -443,7 +443,7 @@ class MeshCoreHome(Activity):
         # Land the focus ring on the checkbox, so arrow-key users reach it first.
         try:
             if grp is not None:
-                grp.focus_obj(ack)
+                lv.group_focus_obj(ack)
         except Exception:
             pass
 
